@@ -1,0 +1,6 @@
+# id	ref	gate	check	hint
+# Gates: always, cmd:NAME, pkg:NAME, file:PATH. Copy to ~/.config/fullup/sentinel.tsv.
+snapper-timer	example	pkg:snapper	unit_enabled snapper-cleanup.timer	sudo systemctl enable --now snapper-cleanup.timer
+sshd-no-passwords	example	file:/etc/ssh/sshd_config.d/10-local.conf	file_has /etc/ssh/sshd_config.d/10-local.conf 'PasswordAuthentication no'	restore the drop-in; see your notes
+pacman-parallel	example	always	grep -q "^ParallelDownloads" /etc/pacman.conf || { echo "ParallelDownloads is off"; exit 1; }	set ParallelDownloads in /etc/pacman.conf
+ssh-dir-mode	example	cmd:ssh	mode_is "$HOME/.ssh" 700	chmod 700 ~/.ssh

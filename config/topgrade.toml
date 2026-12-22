@@ -1,0 +1,83 @@
+# Unattended Topgrade profile for `fullup`.
+# System/firmware/restarts are owned by fullup + omarchy — never double-run them.
+# fullup passes an explicit --only allowlist at runtime; this file sets safe defaults.
+
+[misc]
+assume_yes = true
+ask_retry = false
+auto_retry = 1
+cleanup = true
+pre_sudo = false
+sudo_loop = false
+sudo_loop_interval = 45
+run_in_tmux = false
+notify_end = "never"
+show_distribution_summary = true
+disable = [
+  "system",
+  "config_update",
+  "restarts",
+  "firmware",
+  "self_update",
+  "containers",
+  "distrobox",
+  "toolbx",
+  "vagrant",
+  # Too heavy / disruptive for leave-and-go unattended runs:
+  "nix",
+  "nix_helper",
+  "home_manager",
+  "hyprpm",
+  "flatpak",
+]
+ignore_failures = [
+  "vim",
+  "emacs",
+  "node",
+  "pnpm",
+  "yarn",
+  "pipx",
+  "pip3",
+  "gem",
+  "cargo",
+  "rustup",
+  "go",
+  "vscode",
+  "cursor",
+  "cursor_agent",
+  "codex",
+  "opencode",
+  "claude_code_plugins",
+  "custom_commands",
+  "git_repos",
+  "helix",
+  "tldr",
+  "mise",
+  "hyprpm",
+  "pi",
+  "claude_code",
+  "deno",
+  "bun",
+  "bun_packages",
+  "uv",
+  "yazi",
+  "skills",
+  "github_cli_extensions",
+  "flatpak",
+]
+
+[linux]
+arch_package_manager = "paru"
+
+[firmware]
+upgrade = false
+
+[flatpak]
+use_sudo = false
+
+[mise]
+quiet = true
+interactive = false
+
+[cargo]
+quiet = true

@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed git diffutils python shellcheck gitleaks
+      - uses: actions/checkout@v7
+      - name: ShellCheck
+        run: shellcheck -S warning install.sh bin/* lib/* shims/*
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+      - name: Scan for secrets
+        run: gitleaks dir . --redact

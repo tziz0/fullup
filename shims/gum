@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Unattended gum for fullup.
+#
+# Policy (walk-away safe):
+#   AFFIRM  — recovery / continue prompts so the pipeline does not hard-stop
+#   DECLINE — reboot prompts (never reboot while AFK)
+#   DECLINE — preference / destructive migration prompts (keep current config)
+set -euo pipefail
+
+REAL_GUM="${FULLUP_REAL_GUM:-/usr/bin/gum}"
+
+if [[ "${1:-}" != "confirm" ]]; then
+  exec "$REAL_GUM" "$@"
+fi
+
+shift
+prompt="$*"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/fullup"
+mkdir -p "$state_dir"
+
+lower=$(printf '%s' "$prompt" | tr '[:upper:]' '[:lower:]')
+
+affirm_pat='skip and continue|continue with update|migration .* failed'
+reboot_pat='reboot|kernel has been updated|hyprland has been updated|updates require reboot'
+
+if grep -qE "$reboot_pat" <<<"$lower"; then
+  echo "[fullup/gum] DECLINE reboot: $prompt" >&2
+  printf '%s\tDECLINE_REBOOT\t%s\n' "$(date -Iseconds)" "$prompt" >>"$state_dir/gum-decisions.log"
+  running=$(uname -r)
+  if [[ ! -e /usr/lib/modules/$running/vmlinuz ]] \
+     || [[ $(readlink "/proc/$(pgrep -x Hyprland | head -n 1)/exe" 2>/dev/null) == *'(deleted)'* ]] \
+     || [[ -f ${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/reboot-required ]]; then
+    : >"$state_dir/reboot-needed"
+  else
+    echo "[fullup/gum] reboot prompt ignored — running kernel $running still installed" >&2
+  fi
+  exit 1
+fi
+
+if grep -qE "$affirm_pat" <<<"$lower"; then
+  echo "[fullup/gum] AFFIRM continue: $prompt" >&2
+  printf '%s\tAFFIRM\t%s\n' "$(date -Iseconds)" "$prompt" >>"$state_dir/gum-decisions.log"
+  exit 0
+fi
+
+echo "[fullup/gum] DECLINE preference (keep current config): $prompt" >&2
+printf '%s\tDECLINE_PREF\t%s\n' "$(date -Iseconds)" "$prompt" >>"$state_dir/gum-decisions.log"
+exit 1

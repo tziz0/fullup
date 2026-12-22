@@ -1,0 +1,13 @@
+[Unit]
+Description=Check twice a day whether a fullup run is due
+
+[Timer]
+# Twice, so a missed noon prompt can still catch you in the evening.
+OnCalendar=*-*-* 12:00:00
+OnCalendar=*-*-* 19:00:00
+Persistent=true
+RandomizedDelaySec=10m
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Ask to run fullup when a system update is due
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+SyslogIdentifier=fullup
+ExecStart=%h/.local/bin/fullup --auto

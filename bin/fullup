@@ -1,0 +1,1215 @@
+#!/usr/bin/env bash
+# fullup: one-command, leave-it-running system update for Omarchy (Arch Linux).
+#
+# One password prompt, then no more questions. Never reboots by itself and
+# declines optional migration prompts.
+set -euo pipefail
+
+# A timer-started run may not have this directory on PATH; clean-system lives here.
+PATH="$PATH:$(dirname "$(readlink -f "$0")")"
+
+FULLUP_ROOT="${FULLUP_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/fullup}"
+FULLUP_STATE="${FULLUP_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fullup}"
+FULLUP_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/fullup"
+FULLUP_BIN="$FULLUP_ROOT/shims"
+LOG_DIR="$FULLUP_STATE/logs"
+STAMP="$(date '+%Y%m%d-%H%M%S')"
+LOG="$LOG_DIR/fullup-$STAMP.log"
+TOPGRADE_CFG="$FULLUP_CFG/topgrade.toml"
+LOCK_FILE="$FULLUP_STATE/fullup.lock"
+RUN_META="$FULLUP_STATE/running.pid"
+RUN_META_OWNED=0
+STATUS_JSON="$FULLUP_STATE/last.json"
+LAST_SUCCESS_FILE="$FULLUP_STATE/last-success"
+LAST_ATTEMPT_FILE="$FULLUP_STATE/last-attempt"
+PIPELINE_SUCCESS_FILE="$FULLUP_STATE/last-pipeline-success"
+# Fixed by Omarchy: omarchy-update-analyze-logs reads the transcript here.
+OMARCHY_LOG="${OMARCHY_LOG:-/tmp/omarchy-update.log}"
+POWER_DIR="${FULLUP_POWER_DIR:-/sys/class/power_supply}"
+FULLUP_MODE="manual"        # manual | scheduled
+
+# Defaults. Override any of these in ~/.config/fullup/config.env.
+# shellcheck disable=SC2034  # some are read only by the files in lib/
+{
+  SENTINEL_FILE="$FULLUP_CFG/sentinel.tsv"
+  MAX_LOGS=30
+  BOOT_MIN_KB=307200          # ~300 MiB free on /boot
+  ROOT_MIN_KB=2097152         # 2 GiB on /
+  SUDO_LOOP_SECS=40
+  STEP_RETRIES=2
+  RETRY_PAUSE_SECS=8
+  OMARCHY_RETRIES=3           # only for pacman download aborts (mirror stalls)
+  OMARCHY_RETRY_PAUSE_SECS=60
+  LSOF_DELETED_WARN=80        # warn only
+  LSOF_DELETED_REBOOT=400     # strong signal only
+  INTERVAL_DAYS=14
+  AUTH_WAIT_SECS=600          # scheduled runs: how long the password prompt waits
+  BATTERY_ABORT_PCT=15
+  BATTERY_AUTO_DEFER_PCT=25   # scheduled runs defer below this on battery
+  FULLUP_QUIET_SKIP=1
+  FULLUP_TERMINAL="xdg-terminal-exec"
+  UPDATE_HOSTS="github.com objects.githubusercontent.com release-assets.githubusercontent.com registry.npmjs.org aur.archlinux.org dl.flathub.org mise-versions.jdx.dev tuf-repo-cdn.sigstore.dev"
+}
+
+if [[ -f $FULLUP_CFG/config.env ]]; then
+  # shellcheck disable=SC1091
+  source "$FULLUP_CFG/config.env"
+fi
+
+for lib in reboot health sentinel; do
+  # shellcheck disable=SC1090
+  source "$FULLUP_ROOT/lib/$lib.sh"
+done
+
+mkdir -p "$LOG_DIR" "$FULLUP_STATE"
+
+R=$'\033[0;31m' G=$'\033[0;32m' Y=$'\033[1;33m' B=$'\033[0;34m'
+C=$'\033[0;36m' W=$'\033[1m' N=$'\033[0m'
+
+FAILURES=()
+CORE_FAILURES=()
+WARNINGS=()
+REGRESSIONS=()
+STEP_TIMES=()
+SUDO_LOOP_PID=""
+STARTED_AT="$(date +%s)"
+REBOOT_REASONS=()
+
+hdr()  { printf '\n%s%s▶ %s%s\n' "$W" "$B" "$*" "$N"; }
+ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
+info() { printf '  %s→%s %s\n' "$C" "$N" "$*"; }
+warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; WARNINGS+=("$*"); }
+fail() { printf '  %s✗%s %s\n' "$R" "$N" "$*"; FAILURES+=("$*"); }
+fail_core() {
+  fail "$1"
+  CORE_FAILURES+=("$1")
+}
+
+need_reboot() {
+  local reason=$1
+  REBOOT_REASONS+=("$reason")
+  : >"$FULLUP_STATE/reboot-needed"
+  printf '%s\t%s\n' "$(date -Iseconds)" "$reason" >>"$FULLUP_STATE/reboot-reasons.log"
+  warn "reboot recommended: $reason"
+}
+
+cleanup_on_exit() {
+  if [[ -n ${SUDO_LOOP_PID:-} ]] && kill -0 "$SUDO_LOOP_PID" 2>/dev/null; then
+    kill "$SUDO_LOOP_PID" 2>/dev/null || true
+    wait "$SUDO_LOOP_PID" 2>/dev/null || true
+  fi
+  if (( RUN_META_OWNED )); then
+    rm -f "$RUN_META"
+  fi
+  # The flock drops when FD 9 closes with the process.
+}
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ─── Schedule clock ──────────────────────────────────────────────────────────
+
+stamp_success() {
+  {
+    date +%s
+    date -Iseconds
+  } >"$LAST_SUCCESS_FILE"
+}
+
+stamp_pipeline_success() {
+  stamp_success
+  {
+    date +%s
+    date -Iseconds
+    echo pipeline=1
+  } >"$PIPELINE_SUCCESS_FILE"
+}
+
+stamp_attempt() {
+  local result=$1
+  {
+    date +%s
+    date -Iseconds
+    echo "result=$result"
+  } >"$LAST_ATTEMPT_FILE"
+}
+
+days_since_success() {
+  if [[ ! -f $LAST_SUCCESS_FILE ]]; then
+    echo 9999
+    return
+  fi
+  local last now
+  last=$(head -1 "$LAST_SUCCESS_FILE" 2>/dev/null || echo 0)
+  now=$(date +%s)
+  if ! [[ $last =~ ^[0-9]+$ ]]; then
+    echo 9999
+    return
+  fi
+  echo $(( (now - last) / 86400 ))
+}
+
+is_update_due() {
+  local days
+  days=$(days_since_success)
+  (( days >= INTERVAL_DAYS ))
+}
+
+notify() {
+  local urgency=$1 title=$2 body=$3
+  command -v notify-send >/dev/null 2>&1 || return 0
+  notify-send -a fullup -u "$urgency" -- "$title" "$body" 2>/dev/null || true
+}
+
+# ─── Session and power state ─────────────────────────────────────────────────
+
+ensure_session_env() {
+  # systemd --user timers sometimes lack WAYLAND_DISPLAY; recover from the session.
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+  if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} && -S $XDG_RUNTIME_DIR/bus ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  fi
+
+  if [[ -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} ]]; then
+    local env_blob line
+    env_blob=$(systemctl --user show-environment 2>/dev/null || true)
+    if [[ -n $env_blob ]]; then
+      while IFS= read -r line; do
+        case "$line" in
+          WAYLAND_DISPLAY=*|DISPLAY=*|DBUS_SESSION_BUS_ADDRESS=*|XDG_RUNTIME_DIR=*|XDG_CURRENT_DESKTOP=*)
+            # shellcheck disable=SC2163
+            export "$line"
+            ;;
+        esac
+      done <<<"$env_blob"
+    fi
+  fi
+
+  if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+    local sock
+    for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+      [[ -S $sock ]] || continue
+      export WAYLAND_DISPLAY
+      WAYLAND_DISPLAY=$(basename "$sock")
+      break
+    done
+  fi
+
+  [[ -n ${WAYLAND_DISPLAY:-} || -n ${DISPLAY:-} ]]
+}
+
+graphical_session_idle() {
+  # Return 0 if the active graphical session reports IdleHint=yes (user AFK).
+  local sid type idle active class
+  while read -r sid; do
+    [[ -n $sid ]] || continue
+    class=$(loginctl show-session "$sid" -p Class --value 2>/dev/null || true)
+    type=$(loginctl show-session "$sid" -p Type --value 2>/dev/null || true)
+    active=$(loginctl show-session "$sid" -p Active --value 2>/dev/null || true)
+    idle=$(loginctl show-session "$sid" -p IdleHint --value 2>/dev/null || true)
+    [[ $class == user ]] || continue
+    [[ $type == wayland || $type == x11 ]] || continue
+    [[ $active == yes ]] || continue
+    [[ $idle == yes ]] && return 0
+    return 1
+  done < <(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}')
+  # No graphical session found — treat as not idle-for-prompt (caller checks env).
+  return 1
+}
+
+battery_percent() {
+  local b
+  for b in "$POWER_DIR"/BAT*/capacity; do
+    [[ -r $b ]] || continue
+    cat "$b"
+    return
+  done
+}
+
+on_ac_power() {
+  # A machine without a battery always counts as on AC.
+  [[ -n $(battery_percent) ]] || return 0
+  local supply
+  for supply in "$POWER_DIR"/*/; do
+    [[ -r ${supply}type && -r ${supply}online ]] || continue
+    [[ $(<"${supply}type") == Mains && $(<"${supply}online") == 1 ]] && return 0
+  done
+  return 1
+}
+
+# Is now a good time for a password prompt? 0 = yes, 2 = try again later.
+auto_presence_gate() {
+  ensure_session_env || {
+    warn "no graphical session, deferring"
+    stamp_attempt deferred-no-session
+    return 2
+  }
+
+  if graphical_session_idle; then
+    # No notification: nobody is there to read it.
+    warn "session idle, deferring the password prompt"
+    stamp_attempt deferred-idle
+    return 2
+  fi
+
+  if ! on_ac_power; then
+    local cap
+    cap=$(battery_percent)
+    if [[ -n $cap ]] && (( cap < BATTERY_AUTO_DEFER_PCT )); then
+      warn "on battery at ${cap}%, deferring"
+      stamp_attempt deferred-battery
+      notify normal "fullup deferred" "On battery (${cap}%). Plug in and it will retry later."
+      return 2
+    fi
+    info "on battery (${cap:-?}%), continuing"
+  fi
+
+  return 0
+}
+
+human_secs() {
+  local s=$1
+  if (( s < 60 )); then printf '%ds' "$s"
+  elif (( s < 3600 )); then printf '%dm%02ds' $((s / 60)) $((s % 60))
+  else printf '%dh%02dm' $((s / 3600)) $(((s % 3600) / 60))
+  fi
+}
+
+json_escape_list() {
+  # stdin lines → JSON string array (no python required)
+  local first=1 line
+  printf '['
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue
+    line=${line//\\/\\\\}
+    line=${line//\"/\\\"}
+    line=${line//$'\t'/\\t}
+    if (( first )); then first=0; else printf ','; fi
+    printf '"%s"' "$line"
+  done
+  printf ']'
+}
+
+rotate_logs() {
+  local files=() i
+  mapfile -t files < <(ls -1t "$LOG_DIR"/fullup-*.log 2>/dev/null || true)
+  for (( i=MAX_LOGS; i<${#files[@]}; i++ )); do
+    rm -f "${files[$i]}"
+  done
+}
+
+# ─── Inhibit, then lock, then authenticate (order matters) ───────────────────
+
+reexec_inhibited() {
+  # Must run BEFORE flock. exec replaces this process with systemd-inhibit,
+  # which re-invokes fullup as a child that then takes the lock.
+  if [[ -n "${FULLUP_INHIBITED:-}" ]]; then
+    return 0
+  fi
+  if ! command -v systemd-inhibit >/dev/null 2>&1; then
+    warn "systemd-inhibit missing — continuing without sleep/shutdown guard"
+    return 0
+  fi
+  # shutdown included: accidental reboot mid-pacman can brick the system.
+  exec env FULLUP_INHIBITED=1 systemd-inhibit \
+    --what=idle:sleep:shutdown:handle-lid-switch \
+    --who=fullup \
+    --why="System update in progress" \
+    --mode=block \
+    -- "$0" "$@"
+}
+
+acquire_lock() {
+  # Exclusive lock against concurrent fullup / overlapping pacman.
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "fullup: another instance is already running ($LOCK_FILE)" >&2
+    if [[ -f "$RUN_META" ]]; then
+      echo "fullup: holder meta:" >&2
+      cat "$RUN_META" >&2 || true
+    fi
+    exit 1
+  fi
+  RUN_META_OWNED=1
+  printf 'pid=%s\nstarted=%s\n' "$$" "$(date -Iseconds)" >"$RUN_META"
+}
+
+start_sudo_keepalive() {
+  (
+    while true; do
+      sudo -n true 2>/dev/null || exit 0
+      sleep "$SUDO_LOOP_SECS"
+    done
+  ) >/dev/null 2>&1 9>&- &   # its last sleep must not hold the log or the lock
+  SUDO_LOOP_PID=$!
+  ok "sudo keepalive pid $SUDO_LOOP_PID (${SUDO_LOOP_SECS}s)"
+}
+
+# One ordinary sudo prompt for the whole run. sudo timestamps belong to a
+# terminal, which is why scheduled runs open one instead of prompting from the
+# systemd service. No sudoers rule is ever written.
+ask_sudo_once() {
+  hdr "Authenticate (once)"
+  if ! sudo -n true 2>/dev/null; then
+    local rc=0
+    if [[ $FULLUP_MODE == scheduled ]]; then
+      info "a scheduled update is due; close this window to be asked again later"
+      timeout --foreground "$AUTH_WAIT_SECS" sudo -v || rc=$?
+      if (( rc != 0 )); then
+        warn "no password given, will ask again at the next check"
+        stamp_attempt deferred-no-password
+        return 2
+      fi
+    elif ! sudo -v; then
+      fail "sudo authentication failed"
+      return 1
+    fi
+  fi
+  start_sudo_keepalive
+}
+
+# ─── Schedule commands ───────────────────────────────────────────────────────
+
+install_schedule() {
+  hdr "Install schedule"
+  if ! command -v "$FULLUP_TERMINAL" >/dev/null 2>&1; then
+    fail "$FULLUP_TERMINAL not found; scheduled runs need it to open a terminal"
+    return 1
+  fi
+  systemctl --user daemon-reload
+  systemctl --user enable --now fullup.timer
+  ok "timer enabled (checks around 12:00 and 19:00)"
+  if [[ ! -f $LAST_SUCCESS_FILE ]]; then
+    # Starts the clock only. It does not count as a pipeline success.
+    stamp_success
+    info "schedule clock starts now (next due in ${INTERVAL_DAYS}d; no update was run)"
+  fi
+  show_schedule_status
+}
+
+uninstall_schedule() {
+  hdr "Uninstall schedule"
+  systemctl --user disable --now fullup.timer 2>/dev/null || true
+  systemctl --user daemon-reload
+  ok "timer disabled"
+}
+
+last_pipeline_status() {
+  [[ -f $STATUS_JSON ]] || return 0
+  sed -n 's/^  "status": "\([^"]*\)".*/\1/p' "$STATUS_JSON"
+}
+
+show_schedule_status() {
+  hdr "Schedule status"
+  local days status
+  days=$(days_since_success)
+  if [[ -f $LAST_SUCCESS_FILE ]]; then
+    info "clock last reset: $(sed -n 2p "$LAST_SUCCESS_FILE") (${days}d ago)"
+  else
+    info "clock last reset: never"
+  fi
+  status=$(last_pipeline_status)
+  if [[ -z $status ]]; then
+    info "no pipeline run recorded yet"
+  elif [[ $status == *failed* ]]; then
+    warn "last pipeline status: $status"
+  else
+    ok "last pipeline status: $status"
+  fi
+  if [[ -f $LAST_ATTEMPT_FILE ]]; then
+    info "last attempt: $(sed -n 's/^result=//p' "$LAST_ATTEMPT_FILE") at $(sed -n 2p "$LAST_ATTEMPT_FILE")"
+  fi
+  if (( days >= INTERVAL_DAYS )); then
+    info "due: yes"
+  else
+    info "due: no, next in $((INTERVAL_DAYS - days))d"
+  fi
+  info "timer: $(systemctl --user is-enabled fullup.timer 2>/dev/null || true)"
+}
+
+doctor_schedule() {
+  hdr "fullup doctor"
+  local before=${#WARNINGS[@]} newest
+  show_schedule_status
+
+  hdr "Last run"
+  # shellcheck disable=SC2012  # names are ours: no spaces or newlines
+  newest=$(ls -1t "$FULLUP_STATE"/omarchy-update-*.log 2>/dev/null | head -n 1 || true)
+  if [[ -n $newest && $(last_pipeline_status) != *failed* ]] && omarchy_log_indicates_failure "$newest"; then
+    warn "the last Omarchy log reports a failure but the run was not marked failed: $newest"
+  else
+    ok "recorded status agrees with the Omarchy log"
+  fi
+
+  hdr "Session readiness"
+  if ensure_session_env; then
+    ok "display: ${WAYLAND_DISPLAY:-${DISPLAY:-}}"
+  else
+    warn "no Wayland or X display"
+  fi
+  if command -v "$FULLUP_TERMINAL" >/dev/null 2>&1; then
+    ok "terminal launcher: $FULLUP_TERMINAL"
+  else
+    warn "$FULLUP_TERMINAL not found; scheduled runs cannot ask for a password"
+  fi
+  if graphical_session_idle; then
+    info "session currently idle; a scheduled run would defer"
+  else
+    ok "session active"
+  fi
+  if on_ac_power; then
+    ok "AC power connected"
+  else
+    info "on battery ($(battery_percent)%); scheduled runs defer below ${BATTERY_AUTO_DEFER_PCT}%"
+  fi
+
+  (( ${#WARNINGS[@]} == before ))
+}
+
+# ─── Step runner ─────────────────────────────────────────────────────────────
+
+run_step() {
+  local name=$1
+  local kind=optional
+  if [[ ${2:-} == --core ]]; then
+    kind=core
+    shift
+  fi
+  shift
+  hdr "$name"
+  local t0 t1 rc attempt=1
+  t0=$(date +%s)
+  local max=$STEP_RETRIES pause=$RETRY_PAUSE_SECS
+  if [[ $name == "Omarchy update" ]]; then
+    max=$OMARCHY_RETRIES
+    pause=$OMARCHY_RETRY_PAUSE_SECS
+  fi
+  while true; do
+    # `|| rc=$?`, not set +e/set -e: a step that turns errexit back on and then
+    # returns non-zero would otherwise end the whole run here, with no summary
+    # and no notification.
+    rc=0
+    "$@" || rc=$?
+    if (( rc == 0 )); then
+      break
+    fi
+    if (( attempt >= max )) || ! is_retryable_failure "$name"; then
+      break
+    fi
+    warn "$name failed (exit $rc) — retry $attempt/$((max - 1)) in ${pause}s"
+    attempt=$((attempt + 1))
+    sleep "$pause"
+  done
+  t1=$(date +%s)
+  local took=$((t1 - t0))
+  STEP_TIMES+=("$name:${took}s")
+  if (( rc == 0 )); then
+    ok "$name finished ($(human_secs "$took"))"
+  elif [[ $kind == core ]]; then
+    fail_core "$name failed (exit $rc, $(human_secs "$took"))"
+  else
+    fail "$name failed (exit $rc, $(human_secs "$took"))"
+  fi
+  return 0
+}
+
+is_retryable_failure() {
+  case "$1" in
+    "Topgrade"|"Firmware (fwupd)") return 0 ;;
+    "Omarchy update") omarchy_log_download_aborted "$OMARCHY_LOG" ;;
+    *) return 1 ;;
+  esac
+}
+
+# ─── Preflight ───────────────────────────────────────────────────────────────
+
+preflight() {
+  hdr "Preflight"
+  local req=(omarchy sudo paru gum flock)
+  local c
+  for c in "${req[@]}"; do
+    if ! command -v "$c" >/dev/null 2>&1; then
+      fail "missing required command: $c"
+      return 1
+    fi
+  done
+  ok "required commands present"
+
+  if ! mountpoint -q /boot; then
+    fail "/boot is not mounted — refusing to update"
+    return 1
+  fi
+  ok "/boot mounted"
+
+  local boot_kb root_kb
+  boot_kb=$(df -Pk /boot | awk 'NR==2{print $4}')
+  root_kb=$(df -Pk / | awk 'NR==2{print $4}')
+  if (( boot_kb < BOOT_MIN_KB )); then
+    fail "/boot has only $((boot_kb / 1024)) MiB free (need $((BOOT_MIN_KB / 1024))+)"
+    return 1
+  fi
+  ok "/boot free: $((boot_kb / 1024)) MiB"
+  if (( root_kb < ROOT_MIN_KB )); then
+    fail "/ has only $((root_kb / 1024)) MiB free (need $((ROOT_MIN_KB / 1024))+)"
+    return 1
+  fi
+  ok "/ free: $(df -h / | awk 'NR==2{print $4}')"
+
+  if [[ ${FULLUP_DRY_RUN:-0} != 1 ]]; then
+    if [[ -e /var/lib/pacman/db.lck ]]; then
+      if pgrep -x pacman >/dev/null 2>&1 || pgrep -x paru >/dev/null 2>&1 || pgrep -x yay >/dev/null 2>&1; then
+        fail "pacman/paru/yay already running (db.lck held)"
+        return 1
+      fi
+      warn "stale pacman db.lck — removing"
+      sudo rm -f /var/lib/pacman/db.lck
+    fi
+    ok "pacman lock clear"
+  else
+    info "dry-run: skip pacman lock / pacnew scan"
+  fi
+
+  if ! ping -c1 -W3 1.1.1.1 >/dev/null 2>&1 \
+     && ! ping -c1 -W3 9.9.9.9 >/dev/null 2>&1 \
+     && ! ping -c1 -W3 archlinux.org >/dev/null 2>&1; then
+    if curl -fsS -o /dev/null --max-time 5 https://archlinux.org; then
+      ok "network reachable (HTTP)"
+    else
+      fail "no network reachability"
+      return 1
+    fi
+  else
+    ok "network reachable"
+  fi
+
+  local ntp
+  ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo '?')
+  if [[ $ntp != yes ]]; then
+    warn "NTP not synced (NTPSynchronized=$ntp) — signature errors may be clock skew"
+  else
+    ok "NTP synced"
+  fi
+
+  if ! on_ac_power; then
+    local cap
+    cap=$(battery_percent)
+    if [[ $FULLUP_MODE == scheduled ]]; then
+      if [[ -n "$cap" ]] && (( cap < BATTERY_AUTO_DEFER_PCT )); then
+        warn "on battery at ${cap}% — deferring (threshold ${BATTERY_AUTO_DEFER_PCT}%)"
+        return 2
+      fi
+      warn "on battery (${cap:-?}%) — continuing"
+    else
+      if [[ -n "$cap" ]] && (( cap < BATTERY_ABORT_PCT )); then
+        fail "on battery at ${cap}% — plug in (abort below ${BATTERY_ABORT_PCT}%)"
+        return 1
+      fi
+      if [[ -n "$cap" ]]; then
+        warn "on battery (${cap}%) — continuing; plug in if you can"
+      else
+        warn "on battery — continuing; plug in if you can"
+      fi
+    fi
+  else
+    ok "AC power connected"
+  fi
+
+  if [[ ${FULLUP_DRY_RUN:-0} != 1 ]]; then
+    local existing_pacnew=0
+    existing_pacnew=$(sudo find /etc -name '*.pacnew' 2>/dev/null | wc -l | tr -d ' ')
+    if (( existing_pacnew > 0 )); then
+      warn "$existing_pacnew existing .pacnew file(s) before update (will re-report after)"
+    else
+      ok "no pre-existing .pacnew files"
+    fi
+  else
+    info "dry-run: skip pacman lock / pacnew scan"
+  fi
+}
+
+# ─── Arch news gate ──────────────────────────────────────────────────────────
+
+arch_news_gate() {
+  local news="" rc=0
+  set +e
+  news=$(paru --config /dev/null -Pw 2>&1)
+  rc=$?
+  set -e
+
+  if (( rc == 1 )) && [[ "$news" =~ ^[[:space:]]*(no[[:space:]]+new[[:space:]]+news)?[[:space:]]*$ ]]; then
+    ok "no pending Arch news"
+    return 0
+  fi
+  if (( rc != 0 )); then
+    printf '%s\n' "$news"
+    fail "Arch news query failed (exit $rc)"
+    return 1
+  fi
+  if [[ -z "${news//[$' \t\n']/}" ]]; then
+    ok "no pending Arch news"
+    return 0
+  fi
+
+  printf '%s\n' "$news"
+  printf '%s\n' "$news" >"$FULLUP_STATE/last-arch-news.txt"
+
+  local blocked=0 line pkg
+  while IFS= read -r line; do
+    grep -qi 'manual intervention' <<<"$line" || continue
+    pkg=$(sed -nE 's/^(.*[[:space:]])?([a-zA-Z0-9][a-zA-Z0-9@._+-]*)[[:space:]]*>=.*/\2/p' <<<"$line")
+    if [[ -z $pkg ]]; then
+      warn "Arch news asks for manual intervention, read it before you reboot: $line"
+      continue
+    fi
+    pkg="${pkg,,}"
+    if pacman --config /dev/null -Q "$pkg" &>/dev/null; then
+      fail "Arch news: installed package '$pkg' needs manual intervention before upgrading"
+      info "details: $FULLUP_STATE/last-arch-news.txt"
+      blocked=1
+    else
+      info "news mentions $pkg (not installed) — ignoring"
+    fi
+  done <<<"$news"
+
+  if (( blocked )); then
+    return 1
+  fi
+  ok "news reviewed — no installed packages blocked"
+  return 0
+}
+
+# ─── Update steps ────────────────────────────────────────────────────────────
+
+omarchy_log_indicates_failure() {
+  local log=$1
+  [[ -f $log ]] || return 1
+  grep -q 'Something went wrong during the update' "$log" && return 0
+  grep -q 'Config is locked.' "$log" && return 0
+  grep -q 'Initramfs generation may have failed' "$log" && return 0
+  if grep -q 'Updating linux initcpios' "$log" \
+     && ! grep -q 'Initcpio image generation successful' "$log"; then
+    return 0
+  fi
+  return 1
+}
+
+omarchy_log_download_aborted() {
+  # pacman gave up on a download (mirror stall) before changing anything, so
+  # running it again is safe.
+  local log=$1
+  [[ -f $log ]] || return 1
+  grep -q 'failed to retrieve some files' "$log" && grep -q 'no packages were upgraded' "$log"
+}
+
+wait_for_snapper_idle() {
+  local i
+  for i in 1 2 3 4 5; do
+    if ! pgrep -x snapper >/dev/null 2>&1; then
+      return 0
+    fi
+    warn "snapper busy — waiting ${i}/5"
+    sleep 3
+  done
+  warn "snapper still running after 15s — refusing to update without a snapshot"
+  return 1
+}
+
+copy_omarchy_log() {
+  local src=$OMARCHY_LOG
+  local dst="$FULLUP_STATE/omarchy-update-$STAMP.log"
+  if [[ -f $src ]]; then
+    cp -a "$src" "$dst" 2>/dev/null || true
+    info "omarchy log copied → $dst"
+  fi
+}
+
+omarchy_update_unattended() {
+  local real_gum
+  real_gum=$(command -v gum)
+  wait_for_snapper_idle || return 1
+  local rc=0 olog=$OMARCHY_LOG mise_mark="$FULLUP_STATE/omarchy-mise-failed"
+  rm -f "$mise_mark"
+  # OMARCHY_UPDATE_LOGGED=1 skips omarchy's `script` re-exec: its pty is a new
+  # tty, so the sudo timestamp from fullup's one prompt would not count there and
+  # Omarchy would ask again halfway through. tee keeps the transcript where
+  # omarchy-update-analyze-logs reads it.
+  PATH="$FULLUP_BIN:$PATH" FULLUP_REAL_GUM="$real_gum" FULLUP_MISE_FAILED="$mise_mark" \
+    OMARCHY_UPDATE_LOGGED=1 omarchy update -y 2>&1 | tee "$olog" || rc=$?
+  copy_omarchy_log
+  [[ -f $FULLUP_STATE/omarchy-update-$STAMP.log ]] && olog="$FULLUP_STATE/omarchy-update-$STAMP.log"
+  if [[ -f $mise_mark ]]; then
+    warn "mise tool updates failed (exit $(<"$mise_mark")) — rest of the Omarchy update still ran; see $LOG"
+    rm -f "$mise_mark"
+  fi
+  # omarchy-update goes on when its snapshot step fails and says so in one
+  # yellow line mid-log. Carry that into the summary: this run has no rollback point.
+  if grep -Fq 'Continuing the update without a snapshot.' "$olog" 2>/dev/null; then
+    warn "this update ran WITHOUT a pre-update root snapshot — no rollback point for it (sudo snapper -c root list; $olog)"
+  fi
+  if omarchy_log_indicates_failure "$olog"; then
+    info "Omarchy log indicates failure — $olog"
+    return 1
+  fi
+  return "$rc"
+}
+
+flatpak_user_update() {
+  if ! command -v flatpak >/dev/null 2>&1; then
+    info "flatpak not installed — skip"
+    return 0
+  fi
+  flatpak update --user -y
+}
+
+topgrade_unattended() {
+  if ! command -v topgrade >/dev/null 2>&1; then
+    info "topgrade not installed — skip"
+    return 0
+  fi
+  [[ -f $TOPGRADE_CFG ]] || { echo "missing $TOPGRADE_CFG" >&2; return 1; }
+
+  # An allowlist of tools that are installed. Left out on purpose: nix and
+  # home_manager (slow, and they can rewrite the live session), and mise plus
+  # anything it manages, because Omarchy's own update already runs `mise up`.
+  local steps=() pair bin step
+  for pair in \
+    "rustup:rustup" \
+    "cargo:cargo" \
+    "cursor-agent:cursor_agent" \
+    "tldr:tldr" \
+    "deno:deno" \
+    "uv:uv" \
+    "pipx:pipx" \
+    "go:go" \
+    "pnpm:pnpm" \
+    "yarn:yarn" \
+    "bun:bun" \
+    "yazi:yazi" \
+    "gh:github_cli_extensions" \
+    "npm:node" \
+    "opencode:opencode"
+  do
+    bin=${pair%%:*}
+    step=${pair##*:}
+    command -v "$bin" >/dev/null 2>&1 && steps+=("$step")
+  done
+  command -v bun >/dev/null 2>&1 && steps+=(bun_packages)
+  command -v claude >/dev/null 2>&1 && steps+=(claude_code_plugins)
+  command -v npx >/dev/null 2>&1 && steps+=(skills)
+
+  if ((${#steps[@]} == 0)); then
+    info "no optional topgrade tools detected — skipping"
+    return 0
+  fi
+
+  info "topgrade steps: ${steps[*]}"
+  local only_args=() s
+  for s in "${steps[@]}"; do
+    only_args+=(--only "$s")
+  done
+
+  # -y is the CLI form of assume_yes on recent topgrade
+  topgrade --config "$TOPGRADE_CFG" --no-tmux --cleanup --no-ask-retry \
+    -y \
+    "${only_args[@]}"
+}
+
+firmware_update() {
+  if ! command -v fwupdmgr >/dev/null 2>&1; then
+    info "fwupd not installed — skip"
+    return 0
+  fi
+
+  fwupdmgr refresh --force >/dev/null 2>&1 || true
+
+  local out rc=0
+  out=$(fwupdmgr update -y --no-reboot-check 2>&1) || rc=$?
+  printf '%s\n' "$out"
+
+  if grep -qiE 'An update requires a reboot|reboot to complete|successfully installed' <<<"$out"; then
+    need_reboot "firmware update requires reboot"
+  fi
+  # fwupd skips this one quietly (exit 0) every run; a blocked dbx (Secure Boot
+  # revocation list) update needs a person, so say so.
+  if grep -q 'Not enough efivarfs space' <<<"$out"; then
+    warn "UEFI dbx update blocked: not enough efivarfs space — needs manual EFI variable cleanup"
+  fi
+
+  if (( rc == 0 )); then
+    return 0
+  fi
+  if grep -qiE 'No updates available|Nothing to do|No updatable devices|Not updatable|No upgrades|is not currently updatable' <<<"$out"; then
+    ok "no firmware updates available"
+    return 0
+  fi
+  return "$rc"
+}
+
+dkms_kernel_unhealthy() {
+  # True when some DKMS module has no clean "installed" line for this kernel.
+  # A module with no line at all counts: that is what a failed build for a
+  # freshly installed kernel looks like.
+  local status=$1 kernel=$2
+  printf '%s\n' "$status" | awk -F', ' -v k="$kernel" '
+    $1 !~ /^[^ :,\/]+\/[^ ,]+/ { next }
+    { split($1, a, "/"); mods[a[1]] = 1 }
+    $2 == k && $3 ~ /: installed/ && tolower($0) !~ /missing|error|broken/ { good[a[1]] = 1 }
+    END { for (m in mods) if (!(m in good)) exit 0; exit 1 }'
+}
+
+dkms_repair() {
+  if ! command -v dkms >/dev/null 2>&1; then
+    info "dkms not installed — skip"
+    return 0
+  fi
+  local status running vmlinuz kernel rc
+  local kernels=()
+  running=$(uname -r)
+  status=$(dkms status 2>&1 || true)
+  printf '%s\n' "$status"
+  # Every installed kernel with headers, not just the running one: after a
+  # kernel upgrade the running kernel's modules are gone and the kernel that
+  # matters is the one the next boot uses. Only package-owned kernels count:
+  # some setups keep the replaced kernel's tree until reboot, and building
+  # modules for that one only leaves stale DKMS trees behind.
+  for vmlinuz in /usr/lib/modules/*/vmlinuz; do
+    kernel=$(basename "$(dirname "$vmlinuz")")
+    [[ -f $vmlinuz && -d /usr/lib/modules/$kernel/build ]] || continue
+    if ! pacman -Qoq "$vmlinuz" >/dev/null 2>&1; then
+      info "skipping $kernel: not package-owned (retained running kernel until reboot)"
+      continue
+    fi
+    kernels+=("$kernel")
+  done
+  for kernel in "${kernels[@]}"; do
+    if ! dkms_kernel_unhealthy "$status" "$kernel"; then
+      ok "DKMS healthy for $kernel"
+      continue
+    fi
+    warn "DKMS modules missing or broken for $kernel — autoinstall"
+    rc=0
+    sudo dkms autoinstall -k "$kernel" || rc=$?
+    if (( rc != 0 )) || dkms_kernel_unhealthy "$(dkms status 2>&1 || true)" "$kernel"; then
+      fail "dkms autoinstall did not fix $kernel (exit $rc)"
+      continue
+    fi
+    ok "dkms autoinstall completed for $kernel"
+    [[ $kernel == "$running" ]] && need_reboot "DKMS modules rebuilt for running kernel $kernel"
+  done
+  return 0
+}
+
+extra_maintenance() {
+  if command -v pkgfile >/dev/null 2>&1; then
+    info "updating pkgfile database"
+    sudo pkgfile -u >/dev/null 2>&1 || warn "pkgfile update failed"
+  fi
+
+  if command -v updatedb >/dev/null 2>&1; then
+    info "updating locate database"
+    sudo updatedb >/dev/null 2>&1 || warn "updatedb failed"
+  fi
+
+  if command -v limine-snapper-sync >/dev/null 2>&1; then
+    info "syncing limine snapper entries"
+    sudo limine-snapper-sync >/dev/null 2>&1 || warn "limine-snapper-sync failed"
+  fi
+
+  local pacnews=()
+  mapfile -t pacnews < <(sudo find /etc -name '*.pacnew' 2>/dev/null || true)
+  if ((${#pacnews[@]} > 0)); then
+    warn "${#pacnews[@]} .pacnew file(s) need manual review (never auto-merged):"
+    local f
+    for f in "${pacnews[@]}"; do info "$f"; done
+    printf '%s\n' "${pacnews[@]}" >"$FULLUP_STATE/last-pacnew.txt"
+  else
+    ok "no .pacnew files"
+    rm -f "$FULLUP_STATE/last-pacnew.txt"
+  fi
+
+  local failed_units scope
+  for scope in --system --user; do
+    if ! failed_units=$(systemctl "$scope" --failed --no-legend --no-pager); then
+      warn "could not query failed systemd units (${scope#--})"
+    elif [[ -n $failed_units ]]; then
+      warn "failed systemd units (${scope#--}):"
+      printf '%s\n' "$failed_units" | sed 's/^/    /'
+    else
+      ok "no failed systemd units (${scope#--})"
+    fi
+  done
+
+  health_checks
+
+  fullup_detect_reboot_needed
+}
+
+# ─── Summary ─────────────────────────────────────────────────────────────────
+
+write_status_json() {
+  local status=$1 elapsed=$2
+  local reboot=false
+  [[ -f $FULLUP_STATE/reboot-needed ]] && reboot=true
+  local fail_json warn_json steps_json reasons_json regressions_json
+  fail_json=$(printf '%s\n' "${FAILURES[@]+"${FAILURES[@]}"}" | json_escape_list)
+  warn_json=$(printf '%s\n' "${WARNINGS[@]+"${WARNINGS[@]}"}" | json_escape_list)
+  steps_json=$(printf '%s\n' "${STEP_TIMES[@]+"${STEP_TIMES[@]}"}" | json_escape_list)
+  reasons_json=$(printf '%s\n' "${REBOOT_REASONS[@]+"${REBOOT_REASONS[@]}"}" | json_escape_list)
+  regressions_json=$(printf '%s\n' "${REGRESSIONS[@]+"${REGRESSIONS[@]}"}" | json_escape_list)
+  cat >"$STATUS_JSON" <<EOF
+{
+  "stamp": "$STAMP",
+  "status": "$status",
+  "reboot_needed": $reboot,
+  "duration_s": $elapsed,
+  "log": "$LOG",
+  "failures": $fail_json,
+  "warnings": $warn_json,
+  "regressions": $regressions_json,
+  "steps": $steps_json,
+  "reboot_reasons": $reasons_json
+}
+EOF
+}
+
+summarize() {
+  local elapsed=$(( $(date +%s) - STARTED_AT ))
+  hdr "Summary"
+  info "log: $LOG"
+  info "status json: $STATUS_JSON"
+  info "duration: $(human_secs "$elapsed")"
+  ((${#STEP_TIMES[@]} > 0)) && info "steps: ${STEP_TIMES[*]}"
+
+  local status="ok"
+  if ((${#CORE_FAILURES[@]} > 0)); then
+    status="failed"
+  elif ((${#WARNINGS[@]} > 0)) || ((${#FAILURES[@]} > 0)); then
+    status="ok-with-warnings"
+  fi
+  if ((${#FAILURES[@]} > 0)); then
+    printf '\n  %sFailures:%s\n' "$R" "$N"
+    local f; for f in "${FAILURES[@]}"; do printf '    - %s\n' "$f"; done
+  fi
+  if ((${#WARNINGS[@]} > 0)); then
+    printf '\n  %sWarnings:%s\n' "$Y" "$N"
+    local w; for w in "${WARNINGS[@]}"; do printf '    - %s\n' "$w"; done
+  fi
+
+  if [[ -f $FULLUP_STATE/reboot-needed ]]; then
+    printf '\n  %s⚠  Reboot recommended when you are back:%s\n' "$Y" "$N"
+    local r
+    for r in "${REBOOT_REASONS[@]+"${REBOOT_REASONS[@]}"}"; do
+      printf '    - %s\n' "$r"
+    done
+    status="${status}+reboot"
+  else
+    ok "no reboot required right now"
+  fi
+
+  write_status_json "$status" "$elapsed"
+
+  if command -v notify-send >/dev/null 2>&1; then
+    local title body urgency=normal
+    case $status in
+      ok|ok+reboot)
+        title="fullup complete"
+        body="Updated + cleaned in $(human_secs "$elapsed")."
+        ;;
+      *warnings*)
+        title="fullup complete (warnings)"
+        body="Finished with warnings in $(human_secs "$elapsed"). See $LOG"
+        ;;
+      *)
+        title="fullup finished with errors"
+        body="Some steps failed ($(human_secs "$elapsed")). See $LOG"
+        urgency=critical
+        ;;
+    esac
+    if ((${#REGRESSIONS[@]} > 0)); then
+      title="fullup: ${#REGRESSIONS[@]} past fix(es) undone"
+      body="${REGRESSIONS[*]:0:6}"
+      if ((${#REGRESSIONS[@]} > 6)); then body+=" +$((${#REGRESSIONS[@]} - 6)) more"; fi
+      body+=$'\n'"See $LOG"
+      urgency=critical
+    fi
+    [[ -f $FULLUP_STATE/reboot-needed ]] && body+=$'\n'"Reboot recommended."
+    notify "$urgency" "$title" "$body"
+  fi
+
+  printf '\n%s%s  fullup done — status: %s%s\n\n' "$W" "$G" "$status" "$N"
+
+  # Only a run whose core steps all succeeded resets the schedule clock.
+  if ((${#CORE_FAILURES[@]} == 0)); then
+    stamp_pipeline_success
+    stamp_attempt success
+    fullup_run_hooks post-success
+  else
+    stamp_attempt failed
+  fi
+
+  ((${#CORE_FAILURES[@]} == 0))
+}
+
+# ─── Entry points ────────────────────────────────────────────────────────────
+
+run_dry_run() {
+  FULLUP_DRY_RUN=1
+  hdr "dry-run"
+  info "would run: Preflight, Arch news, Omarchy update, Flatpak (user), Topgrade, Firmware (fwupd), DKMS repair, System cleanup, Extra maintenance"
+  local preflight_rc=0
+  preflight || preflight_rc=$?
+  if command -v clean-system >/dev/null 2>&1; then
+    run_step "System cleanup preview" clean-system --unattended --dry-run
+  fi
+  (( preflight_rc == 0 && ${#FAILURES[@]} == 0 ))
+}
+
+usage() {
+  cat <<'EOF'
+Usage: fullup [OPTION]
+
+  (no args)              Run a full update now (one sudo prompt)
+  --install-schedule     Enable the systemd user timer
+  --uninstall-schedule   Disable the timer
+  --status               Show the last run and when the next is due
+  --doctor               Check that scheduled runs can work
+  --dry-run              Run the read-only checks and say what a run would do
+  --health               Run only the end-of-run health checks
+  --sentinel             Run only the regression sentinel (exits 1 on a regression)
+  --accept-drift         Accept the current package-file drift as the baseline
+  --reboot-needed        Exit 0 if a reboot is recommended, and say why
+  -h, --help             Show this help
+
+Used by the timer:
+  --auto                 If an update is due and you look present, open a
+                         terminal running --scheduled
+  --scheduled            Like a normal run, but a missing password means
+                         "ask again later" instead of a failure
+
+Config:   ~/.config/fullup/config.env
+Sentinel: ~/.config/fullup/sentinel.tsv
+Hooks:    ~/.config/fullup/hooks/post-success.d/
+EOF
+}
+
+run_pipeline() {
+  hdr "fullup $STAMP"
+  info "mode: $FULLUP_MODE"
+  info "log: $LOG"
+  [[ -n ${FULLUP_INHIBITED:-} ]] && ok "holding an idle/sleep/shutdown inhibitor for this run"
+
+  local pre_rc=0
+  preflight || pre_rc=$?
+  if (( pre_rc == 2 )); then
+    stamp_attempt deferred-battery
+    notify normal "fullup deferred" "Battery too low for a safe update. Will retry later."
+    return 2
+  fi
+  if (( pre_rc != 0 )); then
+    fail_core "preflight failed"
+    summarize || true
+    return 1
+  fi
+
+  hdr "Arch news gate"
+  if ! arch_news_gate; then
+    fail_core "Arch news gate blocked the update"
+    summarize || true
+    return 1
+  fi
+
+  run_step "Omarchy update" --core omarchy_update_unattended
+  run_step "Flatpak (user)" flatpak_user_update
+  run_step "Topgrade" topgrade_unattended
+  run_step "Firmware (fwupd)" firmware_update
+  run_step "DKMS repair" dkms_repair
+  if command -v clean-system >/dev/null 2>&1; then
+    run_step "System cleanup" clean-system --unattended
+  else
+    warn "clean-system not found, skipping cache cleanup"
+  fi
+  run_step "Extra maintenance" extra_maintenance
+
+  summarize
+}
+
+run_update() {
+  # 1) inhibit (re-exec), 2) lock, 3) authenticate, 4) tee the log
+  reexec_inhibited "$@"
+  acquire_lock
+
+  if [[ -f $FULLUP_STATE/reboot-needed ]] && ! fullup_reboot_needed_exit >/dev/null; then
+    rm -f "$FULLUP_STATE/reboot-needed"
+  fi
+  rotate_logs
+
+  local rc=0
+  ask_sudo_once || rc=$?
+  (( rc == 2 )) && exit 0   # deferred, not failed
+  (( rc == 0 )) || exit 1
+
+  # Closing the window must not kill pacman halfway through a transaction.
+  trap '' HUP
+
+  # Redirect after the prompt so tee never swallows it.
+  exec > >(tee -a "$LOG") 2>&1
+
+  run_pipeline || rc=$?
+  (( rc == 2 )) && exit 0
+  exit "$rc"
+}
+
+run_auto() {
+  if ! is_update_due; then
+    stamp_attempt skipped-not-due
+    [[ $FULLUP_QUIET_SKIP == 1 ]] || echo "fullup --auto: not due ($(days_since_success)d of ${INTERVAL_DAYS}d)"
+    return 0
+  fi
+
+  auto_presence_gate || return 0
+
+  # A separate unit, so the terminal outlives this oneshot service. With
+  # KillMode=process an update survives its window being closed.
+  local -a vars=()
+  local v
+  for v in WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP; do
+    [[ -n ${!v:-} ]] && vars+=("--setenv=$v=${!v}")
+  done
+  stamp_attempt prompted
+  notify normal "System update due" "Enter your password in the fullup window to start, or close it to be asked later."
+  systemd-run --user --quiet --collect --unit=fullup-scheduled \
+    --property=KillMode=process "${vars[@]}" \
+    -- "$FULLUP_TERMINAL" "$(readlink -f "$0")" --scheduled
+}
+
+main() {
+  case "${1:-}" in
+    -h|--help) usage ;;
+    --status) show_schedule_status ;;
+    --doctor) doctor_schedule ;;
+    --reboot-needed) fullup_reboot_needed_exit ;;
+    --install-schedule) install_schedule ;;
+    --uninstall-schedule) uninstall_schedule ;;
+    --dry-run) run_dry_run ;;
+    --sentinel)
+      sentinel_checks
+      ((${#REGRESSIONS[@]} == 0))
+      ;;
+    --accept-drift) accept_package_drift ;;
+    --health)
+      # Standalone: the topgrade check reads the newest run log.
+      # shellcheck disable=SC2012  # names are ours: no spaces or newlines
+      LOG=$(ls -1t "$LOG_DIR"/fullup-*.log 2>/dev/null | head -n 1 || true)
+      if [[ -t 0 ]]; then sudo -v || true; fi
+      health_checks
+      ((${#WARNINGS[@]} == 0))
+      ;;
+    --auto) run_auto ;;
+    --scheduled) FULLUP_MODE=scheduled; run_update --scheduled ;;
+    "") run_update ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; return 2 ;;
+  esac
+}
+
+main "$@"

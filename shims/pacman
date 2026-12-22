@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# fullup query shim — unprivileged pacman -Q* when pacman.conf is unreadable.
+# With a readable config, pass everything through: --config /dev/null drops the
+# sync repos, so -Qm/-Qem/-Qu fail ("no usable package repositories
+# configured") and omarchy-update-aur-pkgs skips AUR updates.
+set -euo pipefail
+real=/usr/bin/pacman
+if (( EUID == 0 )) || pacman-conf >/dev/null 2>&1; then
+  exec "$real" "$@"
+fi
+for a in "$@"; do
+  if [[ "$a" == --config ]]; then
+    exec "$real" "$@"
+  fi
+done
+query=0
+for a in "$@"; do
+  case "$a" in
+    -Q*|--query|-F*|--files|-V|--version|-h|--help) query=1 ;;
+  esac
+done
+if (( query == 1 )); then
+  exec "$real" --config /dev/null "$@"
+fi
+exec "$real" "$@"

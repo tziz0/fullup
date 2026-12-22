@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Omarchy calls `yay` for the AUR; this runs paru instead.
+# Shim presents a yay-compatible entrypoint with noninteractive defaults.
+set -euo pipefail
+
+if ! command -v paru >/dev/null 2>&1; then
+  echo "[fullup/yay] paru not found" >&2
+  exit 127
+fi
+
+args=("$@")
+
+has_flag() {
+  local want=$1 a
+  for a in "${args[@]}"; do
+    [[ "$a" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+# Keep sudo warm during long AUR builds — only when there is a sudo timestamp
+# to keep warm.
+if ! has_flag --sudoloop && ! has_flag --nosudoloop; then
+  if sudo -n -v 2>/dev/null; then args+=(--sudoloop); else args+=(--nosudoloop); fi
+fi
+
+# Never block on PKGBUILD review while unattended.
+has_flag --skipreview || has_flag --review || has_flag --noreview || args+=(--skipreview)
+
+# Never prompt for clean confirmation mid-run.
+has_flag --noconfirm || args+=(--noconfirm)
+
+exec paru "${args[@]}"

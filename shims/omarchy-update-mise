@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Omarchy's mise step for fullup: same update, but a failure no longer aborts
+# `omarchy update` (orphans, log analysis, restarts) after system packages are
+# already in because GitHub or npm had a hiccup.
+# fullup reads the marker and reports a warning instead.
+set -uo pipefail
+
+real=/usr/bin/omarchy-update-mise
+[[ -x $real ]] || exit 0
+
+"$real" "$@" && exit 0
+rc=$?
+echo "[fullup/mise] mise update failed (exit $rc) — continuing; fullup will report it" >&2
+[[ -n ${FULLUP_MISE_FAILED:-} ]] && printf '%s\n' "$rc" >"$FULLUP_MISE_FAILED"
+exit 0

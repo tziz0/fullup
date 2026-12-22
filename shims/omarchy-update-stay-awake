@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Omarchy's update stay-awake, as seen from a fullup run: nothing to do.
+#
+# fullup already holds a systemd-inhibit idle:sleep:shutdown lock for the whole
+# run, and hypridle honours idle inhibitors. The real script may ask for a
+# password again, which breaks the one-prompt rule.
+exit 0

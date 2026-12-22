@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# clean-system — conservative system cache and stale-runtime cleaner
+# Usage: clean-system [--dry-run|-n] [--unattended]
+set -uo pipefail
+
+DRY_RUN=false
+UNATTENDED=false
+FAILED=0
+TOTAL=0
+UNMEASURED=()
+
+usage() {
+  cat <<'EOF'
+Usage: clean-system [OPTION]
+
+Clean bounded system caches and stale runtimes.
+
+  -n, --dry-run        Show native cleanup candidates; change nothing
+      --unattended     Never read stdin or request interactive elevation
+  -h, --help           Show this help
+
+Cleaners:
+  Pacman package cache, unused Mise tools, unused system Flatpak refs,
+  thumbnails, and the systemd journal.
+
+Trash and broken symlinks are reported but never removed.
+EOF
+}
+
+invocation_error() {
+  printf 'clean-system: %s\n' "$1" >&2
+  printf 'Try '\''clean-system --help'\'' for usage.\n' >&2
+  exit 2
+}
+
+while (( $# > 0 )); do
+  case "$1" in
+    -n|--dry-run) DRY_RUN=true ;;
+    --unattended) UNATTENDED=true ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) invocation_error "unknown option: $1" ;;
+    *) invocation_error "unexpected argument: $1" ;;
+  esac
+  shift
+done
+(( $# == 0 )) || invocation_error "unexpected argument: $1"
+
+[[ -n ${HOME:-} ]] || invocation_error 'HOME is not set'
+if (( EUID == 0 )); then
+  invocation_error 'run as a regular user; privileged cleaners use sudo'
+fi
+
+if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
+  R=$'\033[0;31m' G=$'\033[0;32m' Y=$'\033[1;33m'
+  B=$'\033[0;34m' C=$'\033[0;36m' W=$'\033[1m'
+  D=$'\033[2m' N=$'\033[0m'
+else
+  R='' G='' Y='' B='' C='' W='' D='' N=''
+fi
+
+hdr()  { printf '\n%s%s▶ %s%s\n' "$W" "$B" "$*" "$N"; }
+ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
+skip() { printf '  %s–%s %s\n' "$D" "$N" "$*"; }
+info() { printf '  %s→%s %s\n' "$C" "$N" "$*"; }
+warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
+
+failure() {
+  FAILED=$((FAILED + 1))
+  printf '  %s✗%s %s\n' "$R" "$N" "$*"
+}
+
+show_output() {
+  local line
+  while IFS= read -r line; do
+    [[ -n $line ]] && printf '    %s\n' "$line"
+  done <<<"$1"
+}
+
+human() {
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1073741824)      printf "%.1f GiB", b / 1073741824
+    else if (b >= 1048576)    printf "%.1f MiB", b / 1048576
+    else if (b >= 1024)       printf "%.1f KiB", b / 1024
+    else                      printf "%d B", b
+  }'
+}
+
+measure() {
+  local path=$1 destination=$2 output measured
+  if [[ ! -e $path && ! -L $path ]]; then
+    printf -v "$destination" '%s' 0
+    return 0
+  fi
+  # du exits non-zero when one subdirectory is unreadable (pacman's root-only
+  # download-* dirs) but still prints the total of what it read; use that.
+  output=$(du -sb -- "$path" 2>/dev/null | tail -n 1) || true
+  measured=${output%%[[:space:]]*}
+  [[ $measured =~ ^[0-9]+$ ]] || return 1
+  printf -v "$destination" '%s' "$measured"
+}
+
+record_delta() {
+  local label=$1 before=$2 after=$3 removed
+  if (( after > before )); then
+    warn "$label grew during cleanup; measured removal recorded as 0 B"
+    removed=0
+  else
+    removed=$((before - after))
+  fi
+  TOTAL=$((TOTAL + removed))
+  ok "$label — freed $(human "$removed") (measured)"
+}
+
+run_command() {
+  local label=$1 output rc
+  shift
+  if output=$("$@" 2>&1); then
+    ok "$label"
+    [[ -n $output ]] && show_output "$output"
+    return 0
+  else
+    rc=$?
+  fi
+  failure "$label failed (exit $rc)"
+  [[ -n $output ]] && show_output "$output"
+  return 1
+}
+
+sudo_command() {
+  if $UNATTENDED; then
+    sudo -n "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+privileged_available() {
+  if $UNATTENDED && ! sudo -n true 2>/dev/null; then
+    skip 'needs a sudo timestamp; unattended mode never prompts'
+    return 1
+  fi
+  return 0
+}
+
+disk_usage() {
+  local targets=(/ /home) is_tty=0
+  if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
+    is_tty=1
+  fi
+  df -hP -- "${targets[@]}" 2>/dev/null | awk -v is_tty="$is_tty" '
+    NR == 1 {
+      printf "  %-20s %6s %6s %6s %5s  Mounted on\n", $1, $2, $3, $4, $5
+      next
+    }
+    !seen[$6]++ {
+      use = substr($5, 1, length($5) - 1) + 0
+      if (is_tty) {
+        c = (use > 80) ? "\033[0;31m" : (use > 60) ? "\033[1;33m" : "\033[0;32m"
+        reset = "\033[0m"
+      } else {
+        c = ""
+        reset = ""
+      }
+      printf "  %s%-20s %6s %6s %6s %5s%s  %s\n", c, $1, $2, $3, $4, $5, reset, $6
+    }'
+}
+
+acquire_lock() {
+  local lock_dir lock_file
+  lock_dir=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-"$HOME/.cache"}}
+  if [[ ! -d $lock_dir ]]; then
+    mkdir -p -- "$lock_dir" || {
+      failure "cannot create lock directory: $lock_dir"
+      exit 1
+    }
+  fi
+  lock_file="$lock_dir/clean-system.lock"
+  exec {LOCK_FD}>"$lock_file" || {
+    failure "cannot open lock: $lock_file"
+    exit 1
+  }
+  flock -n "$LOCK_FD" || {
+    failure 'another clean-system run is already active'
+    exit 1
+  }
+}
+
+clean_pacman() {
+  local tool=/usr/bin/paccache before after first_ok=true second_ok=true
+  hdr 'Pacman package cache'
+  [[ -x $tool ]] || { skip 'paccache missing; install pacman-contrib'; return; }
+
+  if $DRY_RUN; then
+    run_command 'Installed-package candidate scan (keep 2)' \
+      "$tool" --dryrun --keep 2 || true
+    run_command 'Uninstalled-package candidate scan (keep 0)' \
+      "$tool" --dryrun --uninstalled --keep 0 || true
+    return
+  fi
+
+  privileged_available || return
+  measure /var/cache/pacman/pkg before || before=-1
+  run_command 'Installed package cache pruned (kept 2)' \
+    sudo_command "$tool" --remove --keep 2 || first_ok=false
+  run_command 'Uninstalled package cache pruned' \
+    sudo_command "$tool" --remove --uninstalled --keep 0 || second_ok=false
+
+  if $first_ok && $second_ok && (( before >= 0 )) \
+    && measure /var/cache/pacman/pkg after; then
+    record_delta 'Pacman cache' "$before" "$after"
+  elif (( before < 0 )); then
+    warn 'Pacman cache size could not be measured'
+  fi
+}
+
+clean_mise() {
+  local tool installs before after
+  hdr 'Mise unused tools'
+  tool=$(command -v mise 2>/dev/null || true)
+  [[ -n $tool ]] || { skip 'mise not installed'; return; }
+
+  info 'Policy: tools only; command-line-only and environment-only versions may be prunable'
+  if $DRY_RUN; then
+    run_command 'Mise candidate scan' "$tool" prune --dry-run --tools || true
+    return
+  fi
+
+  installs="${MISE_DATA_DIR:-"$HOME/.local/share/mise"}/installs"
+  measure "$installs" before || before=-1
+  if run_command 'Mise unused tools pruned' "$tool" prune --yes --tools; then
+    if (( before >= 0 )) && measure "$installs" after; then
+      record_delta 'Mise tools' "$before" "$after"
+    else
+      warn 'Mise install size could not be measured'
+    fi
+  fi
+}
+
+clean_flatpak() {
+  local tool=/usr/bin/flatpak before after
+  hdr 'Flatpak unused system refs'
+  [[ -x $tool ]] || { skip 'flatpak not installed'; return; }
+
+  if $DRY_RUN; then
+    skip 'enabled, but installed Flatpak has no non-mutating unused-ref query'
+    return
+  fi
+
+  privileged_available || return
+  measure /var/lib/flatpak before || before=-1
+  if run_command 'Unused system Flatpak refs removed' \
+    sudo_command "$tool" uninstall --system --unused --assumeyes --noninteractive; then
+    if (( before >= 0 )) && measure /var/lib/flatpak after; then
+      record_delta 'Flatpak system installation' "$before" "$after"
+    else
+      warn 'Flatpak installation size could not be measured'
+      UNMEASURED+=('Flatpak')
+    fi
+  fi
+}
+
+clean_thumbnails() {
+  local path before after output rc
+  hdr 'Thumbnail cache'
+  path="${XDG_CACHE_HOME:-"$HOME/.cache"}/thumbnails"
+  case "$path" in
+    "$HOME"/*) ;;
+    *) skip "unsafe cache path outside HOME: $path"; return ;;
+  esac
+  [[ -d $path ]] || { skip 'thumbnail cache not found'; return; }
+  if ! measure "$path" before; then
+    failure "cannot measure thumbnail cache: $path"
+    return
+  fi
+  (( before > 0 )) || { skip 'thumbnail cache already empty'; return; }
+  if $DRY_RUN; then
+    info "thumbnail cache — $(human "$before") would be removed"
+    return
+  fi
+
+  if output=$(find "$path" -mindepth 1 -delete 2>&1); then
+    if measure "$path" after; then
+      record_delta 'Thumbnail cache' "$before" "$after"
+    else
+      failure 'thumbnail cache removed but final size could not be measured'
+    fi
+    return
+  else
+    rc=$?
+  fi
+  failure "thumbnail cleanup failed (exit $rc)"
+  [[ -n $output ]] && show_output "$output"
+}
+
+report_trash() {
+  local path size
+  hdr 'Trash'
+  path="$HOME/.local/share/Trash/files"
+  if ! measure "$path" size; then
+    warn 'Trash size could not be measured; nothing was removed'
+  elif (( size == 0 )); then
+    ok 'Trash is empty'
+  else
+    info "Trash contains $(human "$size"); not removed"
+  fi
+}
+
+clean_journal() {
+  local tool=/usr/bin/journalctl before after
+  hdr 'Systemd journal'
+  [[ -x $tool ]] || { skip 'journalctl not installed'; return; }
+  before=$("$tool" --disk-usage 2>&1) || before='usage unavailable'
+  info "Before: $before"
+  if $DRY_RUN; then
+    info 'would vacuum entries older than 2 weeks and cap archives at 1 GiB'
+    return
+  fi
+  privileged_available || return
+  if run_command 'Journal vacuumed' \
+    sudo_command "$tool" --vacuum-time=2weeks --vacuum-size=1G; then
+    after=$("$tool" --disk-usage 2>&1) || after='usage unavailable'
+    info "After: $after"
+    UNMEASURED+=('journal')
+  fi
+}
+
+report_broken_links() {
+  local roots=() broken=() manual=() root path limit=10 i
+  local steam=0 umu=0 flatpak=0
+  hdr 'Broken symlinks'
+  for root in "$HOME/.local" "$HOME/.config" "$HOME/.var/app"; do
+    [[ -d $root ]] && roots+=("$root")
+  done
+  if (( ${#roots[@]} == 0 )); then
+    skip 'no scan roots found'
+    return
+  fi
+  mapfile -d '' -t broken < <(find "${roots[@]}" -xtype l -print0 2>/dev/null)
+  if (( ${#broken[@]} == 0 )); then
+    ok 'No broken symlinks'
+    return
+  fi
+  info "${#broken[@]} broken symlink(s) found; report only"
+  for path in "${broken[@]}"; do
+    case "$path" in
+      "$HOME/.local/share/Steam/"*) ((steam += 1)) ;;
+      "$HOME/.local/share/umu/"*) ((umu += 1)) ;;
+      "$HOME/.var/app/"*) ((flatpak += 1)) ;;
+      *) manual+=("$path") ;;
+    esac
+  done
+  for ((i = 0; i < ${#manual[@]} && i < limit; i++)); do
+    printf '    %s\n' "${manual[$i]}"
+  done
+  if (( ${#manual[@]} > limit )); then
+    info "$(( ${#manual[@]} - limit )) more not shown"
+  fi
+  if (( steam > 0 )); then info "Runtime trees (summarized): Steam=$steam"; fi
+  if (( umu > 0 )); then info "Runtime trees (summarized): umu=$umu"; fi
+  if (( flatpak > 0 )); then info "Runtime trees (summarized): Flatpak=$flatpak"; fi
+}
+
+if ! $DRY_RUN; then
+  acquire_lock
+fi
+
+printf '\n%s%s' "$W" "$C"
+printf '  ╔════════════════════════════════════════════╗\n'
+printf '  ║   System Cleanup  %-24s ║\n' "$(date '+%F %H:%M')"
+printf '  ╚════════════════════════════════════════════╝\n'
+printf '%s\n' "$N"
+$DRY_RUN && printf '  %s%sDRY RUN — nothing will be deleted%s\n\n' "$Y" "$W" "$N"
+$UNATTENDED && info 'Unattended mode: no prompts or interactive elevation'
+
+printf '  %sBefore:%s\n' "$D" "$N"
+disk_usage
+
+clean_pacman
+clean_mise
+clean_flatpak
+clean_thumbnails
+report_trash
+clean_journal
+report_broken_links
+
+printf '\n%s%s  ══════════════════════════════════════════%s\n' "$W" "$G" "$N"
+if $DRY_RUN; then
+  printf '  %sDry run complete; no mutating command ran%s\n' "$W" "$N"
+else
+  printf '  %sTotal freed (measured): %s%s%s\n' "$W" "$G" "$(human "$TOTAL")" "$N"
+  if (( ${#UNMEASURED[@]} > 0 )); then
+    printf '  %sUnmeasured successful cleaners: %s%s\n' \
+      "$D" "$(IFS=', '; printf '%s' "${UNMEASURED[*]}")" "$N"
+  fi
+  printf '\n  %sAfter:%s\n' "$D" "$N"
+  disk_usage
+fi
+
+if (( FAILED > 0 )); then
+  printf '  %s%d cleaner operation(s) failed%s\n' "$R" "$FAILED" "$N"
+else
+  printf '  %sAll enabled cleaner operations completed%s\n' "$G" "$N"
+fi
+printf '%s%s  ══════════════════════════════════════════%s\n\n' "$W" "$G" "$N"
+
+(( FAILED == 0 ))
